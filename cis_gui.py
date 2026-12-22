@@ -1,181 +1,250 @@
+#!/usr/bin/env python3
+"""Desktop front end for the CIS FortiGate audit."""
+import os
+import queue
+import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
-import subprocess, os, time
-from datetime import datetime
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
-# =========================================================
-# Safe parser for cis_results.tmp
-# =========================================================
-def parse_results(filepath):
-    findings = []
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split(";")
-                entry = {}
-                for part in parts:
-                    if "=" in part:
-                        k, v = part.split("=", 1)
-                        entry[k.strip()] = v.strip()
-                if entry:
-                    findings.append(entry)
-    except Exception as e:
-        print(f"[!] Parse error: {e}")
-    return findings
+from cis_engine import audit, counts, score
+from cis_report import RISKS, save_reports
 
-# =========================================================
-# Generate HTML report
-# =========================================================
-def generate_html(findings, output_html):
-    report_dir = os.path.dirname(output_html)
-    os.makedirs(report_dir, exist_ok=True)
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>CIS FortiGate 7.0.x Compliance Report</title>
-<style>
-body{{font-family:Segoe UI,Arial,sans-serif;background:#fafafa;color:#222;margin:20px;}}
-h1{{color:#0056b3;text-align:center;}}
-table{{border-collapse:collapse;width:100%;margin-top:15px;box-shadow:0 2px 4px rgba(0,0,0,0.1);}}
-th,td{{border:1px solid #ddd;padding:8px;text-align:left;vertical-align:top;}}
-th{{background:#0056b3;color:#fff;}}
-tr:nth-child(even){{background:#f2f2f2;}}
-.pass{{color:green;font-weight:bold;}}
-.fail{{color:red;font-weight:bold;}}
-.manual{{color:orange;font-weight:bold;}}
-footer{{text-align:center;color:#777;margin-top:25px;font-size:12px;}}
-</style>
-</head><body>
-<h1>CIS FortiGate 7.0.x Compliance Report</h1>
-<p><strong>Generated:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-<table>
-<tr><th>ID</th><th>Title</th><th>Risk</th><th>Status</th><th>Fix Type</th><th>Description</th><th>Remediation</th></tr>
-"""
-    for f in findings:
-        sid = f.get("FINDING_ID","N/A")
-        title = f.get("TITLE","N/A")
-        risk = f.get("RISK","N/A")
-        status = f.get("STATUS","N/A")
-        fix = f.get("FIX_TYPE","N/A")
-        desc = f.get("DESCRIPTION","N/A")
-        rem = f.get("REMEDIATION","N/A")
-        cls = {"Pass":"pass","Fail":"fail","Manual":"manual"}.get(status,"")
-        html += f"<tr><td>{sid}</td><td>{title}</td><td>{risk}</td><td class='{cls}'>{status}</td><td>{fix}</td><td>{desc}</td><td>{rem}</td></tr>\n"
-    html += "</table><footer>FortiGate CIS Audit — Automated Report</footer></body></html>"
-    with open(output_html,"w",encoding="utf-8") as f:
-        f.write(html)
-    print(f"[✔] HTML report saved: {output_html}")
+REPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
+COLOURS = {"Pass": "#1e7d45", "Fail": "#b3261e", "Manual": "#9a5b00"}
+BG = "#f4f6f9"
+MONO = ("Consolas", 10)
 
-# =========================================================
-# Run CIS checks
-# =========================================================
-def run_checks(cfg, status_text, progress, summary_labels):
-    start = time.time()
-    temp_out = os.path.join(os.getenv("TEMP","/tmp"),"cis_results.tmp")
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    report_dir = os.path.join(script_dir,"reports")
-    os.makedirs(report_dir,exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_html = os.path.join(report_dir,f"cis_report_{ts}.html")
-    bash = r"C:\Program Files\Git\bin\bash.exe" if os.name=="nt" else "bash"
-    cmd = [bash, os.path.join(script_dir,"cis_check.sh"), cfg, temp_out]
 
-    status_text.delete(1.0,tk.END)
-    status_text.insert(tk.END,f"Running command: {' '.join(cmd)}\n\n","info")
-    status_text.update()
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.report = None
+        self.paths = {}
+        self.hidden = set()
+        self.results = queue.Queue()
+        root.title("CIS FortiGate 7.0.x Compliance Checker")
+        root.geometry("1100x760")
+        root.minsize(860, 560)
+        root.configure(bg=BG)
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure(".", background=BG, font=("Segoe UI", 10))
+        style.configure("Treeview", rowheight=26, background="white", fieldbackground="white")
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        self._build()
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    while proc.poll() is None:
-        time.sleep(0.3)
-        progress.step(2)
-        root.update_idletasks()
-    out, err = proc.communicate()
-    status_text.insert(tk.END,out,"info")
-    if err:
-        status_text.insert(tk.END,err,"error")
+    def _build(self):
+        tk.Label(self.root, text="CIS FortiGate 7.0.x Compliance Checker", bg="#004080", fg="white",
+                 font=("Segoe UI", 15, "bold"), pady=10).pack(fill="x")
 
-    if not os.path.exists(temp_out):
-        messagebox.showerror("Error","No output generated by cis_check.sh")
-        return
+        top = ttk.Frame(self.root, padding=(10, 8))
+        top.pack(fill="x")
+        self.open_button = ttk.Button(top, text="Open config and run…", command=self.choose)
+        self.open_button.pack(side="left")
+        self.redact = tk.BooleanVar()
+        ttk.Checkbutton(top, text="Remove IPs from reports", variable=self.redact).pack(side="left", padx=10)
+        self.html_button = ttk.Button(top, text="Open HTML report", command=self.open_html, state="disabled")
+        self.html_button.pack(side="right")
+        self.folder_button = ttk.Button(top, text="Reports folder", command=self.open_folder, state="disabled")
+        self.folder_button.pack(side="right", padx=6)
 
-    findings = parse_results(temp_out)
-    generate_html(findings,out_html)
+        summary = ttk.Frame(self.root, padding=(10, 0))
+        summary.pack(fill="x")
+        self.cards = {}
+        for name in ("Score", "Fail", "Manual", "Pass"):
+            label = tk.Label(summary, text=f"–\n{name}", bg="white", fg=COLOURS.get(name, "#17202a"),
+                             font=("Segoe UI", 13, "bold"), width=12, pady=6, relief="solid", bd=1)
+            label.pack(side="left", padx=(0, 8))
+            self.cards[name] = label
+        self.status = ttk.Label(summary, text="Choose a FortiGate configuration backup to start.", wraplength=480)
+        self.status.pack(side="left", padx=8)
 
-    total = len(findings)
-    passed = sum(1 for f in findings if f.get("STATUS")=="Pass")
-    failed = sum(1 for f in findings if f.get("STATUS")=="Fail")
-    manual = total - passed - failed
-    t = time.time()-start
-    fs = os.path.getsize(cfg)/1024
+        filters = ttk.Frame(self.root, padding=(10, 8))
+        filters.pack(fill="x")
+        ttk.Label(filters, text="Search").pack(side="left")
+        self.search = tk.StringVar()
+        ttk.Entry(filters, textvariable=self.search, width=28).pack(side="left", padx=(4, 10))
+        self.status_filter = tk.StringVar(value="All statuses")
+        self.risk_filter = tk.StringVar(value="All risks")
+        for var, values in ((self.status_filter, ("All statuses", "Fail", "Manual", "Pass")),
+                            (self.risk_filter, ("All risks",) + RISKS)):
+            ttk.Combobox(filters, textvariable=var, values=values, state="readonly", width=13).pack(side="left", padx=4)
+        self.hide_pass = tk.BooleanVar()
+        self.show_hidden = tk.BooleanVar()
+        self.show_evidence = tk.BooleanVar(value=True)
+        ttk.Checkbutton(filters, text="Hide passed", variable=self.hide_pass).pack(side="left", padx=6)
+        ttk.Checkbutton(filters, text="Show hidden", variable=self.show_hidden).pack(side="left", padx=6)
+        ttk.Checkbutton(filters, text="Evidence panel", variable=self.show_evidence,
+                        command=self.toggle_evidence).pack(side="right")
+        for var in (self.search, self.status_filter, self.risk_filter, self.hide_pass, self.show_hidden):
+            var.trace_add("write", lambda *_: self.refresh())
 
-    status_text.insert(tk.END,f"\nFile: {cfg} ({fs:.1f} KB)\nExecution: {t:.2f}s\n","info")
-    status_text.insert(tk.END,f"Summary: {total} checks — Pass {passed}, Fail {failed}, Manual {manual}\n","info")
-    status_text.insert(tk.END,f"Report: {out_html}\n","pass")
+        self.panes = ttk.PanedWindow(self.root, orient="vertical")
+        self.panes.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
-    summary_labels["pass"]["text"]=f"Pass: {passed}"
-    summary_labels["fail"]["text"]=f"Fail: {failed}"
-    summary_labels["manual"]["text"]=f"Manual: {manual}"
+        table = ttk.Frame(self.panes)
+        columns = (("status", "Status", 80), ("id", "ID", 90), ("title", "Title", 420),
+                   ("risk", "Risk", 80), ("domain", "Domain", 190))
+        self.tree = ttk.Treeview(table, columns=[c[0] for c in columns], show="headings", selectmode="browse")
+        for key, heading, width in columns:
+            self.tree.heading(key, text=heading)
+            self.tree.column(key, width=width, stretch=key == "title")
+        for name, colour in COLOURS.items():
+            self.tree.tag_configure(name, foreground=colour)
+        self.tree.tag_configure("hidden", foreground="#999999")
+        bar = ttk.Scrollbar(table, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self.show_detail())
+        self.panes.add(table, weight=3)
 
-    progress.stop()
-    try: os.remove(temp_out)
-    except: pass
+        self.detail = ttk.Frame(self.panes)
+        actions = ttk.Frame(self.detail)
+        actions.pack(fill="x", pady=4)
+        ttk.Label(actions, text="Finding and evidence", font=("Segoe UI", 11, "bold")).pack(side="left")
+        self.hide_button = ttk.Button(actions, text="Hide finding", command=self.toggle_hidden, state="disabled")
+        self.hide_button.pack(side="right")
+        self.text = tk.Text(self.detail, height=14, wrap="word", bg="white", font=("Segoe UI", 10), padx=10, pady=8)
+        scroll = ttk.Scrollbar(self.detail, command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set, state="disabled")
+        scroll.pack(side="right", fill="y")
+        self.text.pack(fill="both", expand=True)
+        self.text.tag_configure("head", font=("Segoe UI", 11, "bold"), spacing3=4)
+        self.text.tag_configure("label", font=("Segoe UI", 10, "bold"))
+        self.text.tag_configure("code", font=MONO, background="#f7f9fb", wrap="none")
+        self.text.tag_configure("hit", font=MONO + ("bold",), background="#fff1b8", wrap="none")
+        self.panes.add(self.detail, weight=2)
 
-# =========================================================
-# GUI setup
-# =========================================================
-root=tk.Tk()
-root.title("CIS FortiGate 7.0.x Compliance Checker")
-root.geometry("900x700")
-root.configure(bg="#eef2f5")
+    # ---------- running
+    def choose(self):
+        path = filedialog.askopenfilename(
+            title="Select FortiGate configuration", filetypes=(("Configuration", "*.conf *.cfg *.txt"), ("All files", "*")))
+        if path:
+            self.run(path)
 
-style=ttk.Style()
-style.configure("TButton",font=("Arial",10),padding=6)
-style.configure("TLabelframe",background="#eef2f5")
-style.configure("Banner.TLabel",font=("Arial",16,"bold"),background="#004080",foreground="white",padding=10)
+    def run(self, path):
+        self.open_button.configure(state="disabled")
+        self.status.configure(text=f"Auditing {os.path.basename(path)}…")
+        redact = self.redact.get()
 
-banner=ttk.Label(root,text="CIS FortiGate 7.0.x Compliance Checker",style="Banner.TLabel")
-banner.pack(fill="x",pady=5)
+        def work():
+            try:
+                report = audit(path, redact)
+                self.results.put((report, save_reports(report, REPORT_DIR), None))
+            except Exception as error:  # shown to the user in done()
+                self.results.put((None, None, error))
 
-ttk.Label(root,text="Select FortiGate Configuration File:",background="#eef2f5",font=("Arial",12)).pack(pady=10)
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(100, self.done)
 
-button_frame=tk.Frame(root,bg="#eef2f5")
-button_frame.pack()
+    def done(self):
+        try:
+            report, paths, error = self.results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self.done)
+            return
+        self.open_button.configure(state="normal")
+        if error:
+            self.status.configure(text="Audit failed.")
+            messagebox.showerror("Audit failed", str(error))
+            return
+        self.report, self.paths, self.hidden = report, paths, set()
+        n = counts(report["findings"])
+        self.cards["Score"].configure(text=f"{score(report['findings'])}%\nScore")
+        for name in ("Fail", "Manual", "Pass"):
+            self.cards[name].configure(text=f"{n[name]}\n{name}")
+        self.status.configure(text=f"{report['host']} · {report['source']} · HTML, CSV and TXT saved in reports/")
+        self.html_button.configure(state="normal")
+        self.folder_button.configure(state="normal")
+        self.refresh()
 
-def choose_file():
-    f=filedialog.askopenfilename(title="Select Config File")
-    if f:
-        progress.start(10)
-        run_checks(f,status_text,progress,summary_labels)
+    # ---------- display
+    def refresh(self):
+        if not self.report:
+            return
+        selected = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        query = self.search.get().strip().lower()
+        order = {"Fail": 0, "Manual": 1, "Pass": 2}
+        for f in sorted(self.report["findings"], key=lambda f: (order[f["status"]], RISKS.index(f["risk"]))):
+            hidden = f["id"] in self.hidden
+            haystack = " ".join([f["id"], f["title"], f["domain"], f["description"], *f["notes"],
+                                 *(row[1] for row in f["evidence"])]).lower()
+            if (self.status_filter.get() not in ("All statuses", f["status"])
+                    or self.risk_filter.get() not in ("All risks", f["risk"])
+                    or (self.hide_pass.get() and f["status"] == "Pass")
+                    or (hidden and not self.show_hidden.get())
+                    or query not in haystack):
+                continue
+            self.tree.insert("", "end", iid=f["id"], tags=("hidden" if hidden else f["status"],),
+                             values=(f["status"], f["id"], f["title"], f["risk"], f["domain"]))
+        rows = self.tree.get_children()
+        keep = selected[0] if selected and selected[0] in rows else (rows[0] if rows else None)
+        if keep:
+            self.tree.selection_set(keep)
+            self.tree.see(keep)
+        self.show_detail()
 
-ttk.Button(button_frame,text="Browse & Run",command=choose_file).grid(row=0,column=0,padx=6)
-ttk.Button(button_frame,text="Clear",command=lambda:status_text.delete(1.0,tk.END)).grid(row=0,column=1,padx=6)
+    def current(self):
+        selected = self.tree.selection()
+        if not (self.report and selected):
+            return None
+        return next(f for f in self.report["findings"] if f["id"] == selected[0])
 
-# Progress bar
-progress=ttk.Progressbar(root,length=600,mode="indeterminate")
-progress.pack(pady=10)
+    def show_detail(self):
+        f = self.current()
+        t = self.text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self.hide_button.configure(state="normal" if f else "disabled",
+                                   text="Unhide finding" if f and f["id"] in self.hidden else "Hide finding")
+        if f:
+            t.insert("end", f"{f['id']}  {f['title']}  [{f['status']} · {f['risk']}]\n", "head")
+            t.insert("end", "Evidence\n", "label")
+            for note in f["notes"]:
+                t.insert("end", f"• {note}\n")
+            previous = None
+            for number, line, hit in f["evidence"]:
+                if previous is not None and number > previous + 1:
+                    t.insert("end", "      ⋯\n", "code")
+                t.insert("end", f"{number:>6} │ {line}\n", "hit" if hit else "code")
+                previous = number
+            if not f["evidence"] and not f["notes"]:
+                t.insert("end", "No matching config lines.\n")
+            for label, key in (("Description", "description"), ("Business impact", "impact"),
+                               ("Remediation", "remediation"), ("Fix type", "fix")):
+                t.insert("end", f"\n{label}: ", "label")
+                t.insert("end", f[key])
+        t.configure(state="disabled")
 
-# Status output
-status_text=scrolledtext.ScrolledText(root,height=20,width=110,bg="white",fg="#222",font=("Consolas",10))
-status_text.pack(padx=10,pady=10)
+    def toggle_evidence(self):
+        if self.show_evidence.get():
+            self.panes.add(self.detail, weight=2)
+        else:
+            self.panes.forget(self.detail)
 
-status_text.tag_config("info",foreground="#000")
-status_text.tag_config("error",foreground="red")
-status_text.tag_config("pass",foreground="green",font=("Consolas",10,"bold"))
+    def toggle_hidden(self):
+        f = self.current()
+        if f:
+            self.hidden ^= {f["id"]}
+            self.refresh()
 
-# Summary bar
-summary_frame=ttk.LabelFrame(root,text="Summary",padding=10)
-summary_frame.pack(fill="x",pady=8)
-summary_labels={
-    "pass":ttk.Label(summary_frame,text="Pass: 0",foreground="green",font=("Arial",11,"bold")),
-    "fail":ttk.Label(summary_frame,text="Fail: 0",foreground="red",font=("Arial",11,"bold")),
-    "manual":ttk.Label(summary_frame,text="Manual: 0",foreground="orange",font=("Arial",11,"bold")),
-}
-summary_labels["pass"].pack(side="left",padx=15)
-summary_labels["fail"].pack(side="left",padx=15)
-summary_labels["manual"].pack(side="left",padx=15)
+    def open_html(self):
+        webbrowser.open(Path(self.paths["html"]).as_uri())
 
-root.mainloop()
+    def open_folder(self):
+        webbrowser.open(Path(REPORT_DIR).as_uri())
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
