@@ -1,38 +1,73 @@
-# forticis
+# 🛡️ forticis
 
-Audits a FortiGate configuration backup against checks based on the CIS FortiGate Benchmark (59 controls, FortiOS 7.0.x)
-and shows the configuration lines behind every verdict. Python 3.8+ standard library only; runs offline.
+![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)
+![FortiOS 7.0.x](https://img.shields.io/badge/FortiOS-7.0.x-EE3124?logo=fortinet&logoColor=white)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-## Usage
+Audits a FortiGate configuration backup against checks based on the CIS FortiGate Benchmark (59 controls) and shows
+the configuration lines behind every verdict. Uses only the Python standard library and runs offline.
 
-Desktop app (needs Tk; on Debian/Ubuntu `apt install python3-tk`):
+📋 [Changelog](CHANGELOG.md)
 
-    python3 cis_gui.py
+## ✨ Features
 
-Command line:
+| | Feature | What you get |
+|---|---|---|
+| 🔍 | **Evidence** | Config line numbers per finding, with the lines that drive the verdict highlighted |
+| 👁️ | **Show / hide** | Collapse evidence, hide passed or individual findings, mask IP addresses on screen |
+| 🔒 | **Redaction** | Passwords, keys, `ENC` values and SNMP community names are not copied into reports |
+| 🔎 | **Search and filter** | By text, status, risk or domain |
+| 📊 | **Reports** | Interactive HTML (light/dark, printable), CSV and TXT |
+| 🖥️ | **Two interfaces** | Desktop app and command line |
 
-    bash cis_check.sh <config-file>
-    python3 cis_engine.py <config-file> [results-file] [--out-dir DIR] [--redact-network]
+## 🚀 Quick start
 
-Try it with `samples/sample_fortigate.conf`. Each run writes HTML, CSV and TXT reports to `reports/`.
+**🖥️ Desktop app** (needs Tk; on Debian/Ubuntu `apt install python3-tk`):
 
-## Reports
+```bash
+python3 cis_gui.py
+```
 
-- **Evidence** per finding: config line numbers, with the lines that drive the verdict highlighted.
-- **Show / hide**: collapse or hide evidence, hide passed findings, hide individual findings (the HTML report
-  remembers them in your browser; this is a view preference and does not change the score), mask IP addresses.
-- Search, filter by status, risk or domain, light/dark theme, print to PDF.
-- **Redaction**: passwords, keys, `ENC` values and SNMP community names are never copied into reports.
-  `--redact-network` also removes IPv4 addresses. Hostnames, object names and comments remain, and other
-  sensitive values under unusual setting names could too, so review a report before sharing it.
+**⌨️ Command line:**
 
-## Reading results
+```bash
+bash cis_check.sh <config-file>
+```
 
-- `Manual` means the backup alone cannot decide the control.
-- FortiOS backups usually omit default values. When a setting is absent the evidence says so; confirm with
+```bash
+python3 cis_engine.py <config-file> [results-file] [--out-dir DIR] [--redact-network]
+```
+
+🧪 Try it with `samples/sample_fortigate.conf`. Each run writes HTML, CSV and TXT reports to `reports/`.
+
+## 🚦 Reading results
+
+| Status | Meaning |
+|---|---|
+| ✅ **Pass** | The configuration meets the check |
+| ❌ **Fail** | The configuration does not meet the check |
+| ✋ **Manual** | The backup alone cannot decide, or the control needs review |
+
+- **Score** is Pass / (Pass + Fail).
+- ⚠️ FortiOS backups usually omit default values. When a setting is absent the evidence says so; confirm with
   `show full-configuration`, or audit a full-configuration export.
-- Score is Pass / (Pass + Fail).
+- Hiding a finding is a view preference and does not change the score.
 
-## Tests
+## 🔒 Before sharing a report
 
-    python3 -m unittest discover tests
+`--redact-network` also removes IPv4 addresses. Hostnames, object names and comments remain, and sensitive values
+under unusual setting names could too, so review a report before sharing it.
+
+## 🧪 Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+## 📝 Contributing
+
+Add every user-visible change to the **Unreleased** section of [CHANGELOG.md](CHANGELOG.md) in the same pull request.
+
+## 📄 License
+
+[MIT](LICENSE)
